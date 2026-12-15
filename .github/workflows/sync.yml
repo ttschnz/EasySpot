@@ -77,7 +77,11 @@ jobs:
           (umask 077 && printf '%s\n' "$SYNC_DEPLOY_KEY" > "$key")
           if ! public=$(ssh-keygen -y -P '' -f "$key" 2>/dev/null); then
             rm -f "$key"
-            echo "::error::SYNC_DEPLOY_KEY is not an OpenSSH private key without passphrase (paste the whole private key file)"
+            if grep -qE '^[[:blank:]]|[[:blank:]]$' <<<"$SYNC_DEPLOY_KEY"; then
+              echo "::error::SYNC_DEPLOY_KEY has lines starting or ending with spaces, as copied out of a terminal. Set it again straight from the key file (e.g. wl-copy < sync_deploy_key)"
+            else
+              echo "::error::SYNC_DEPLOY_KEY is not an OpenSSH private key without passphrase (paste the whole private key file)"
+            fi
             exit 1
           fi
           rm -f "$key"
