@@ -65,11 +65,19 @@ jobs:
             echo "::error::SYNC_DEPLOY_KEY has Windows line endings (CR LF): set it again with LF line endings"
             exit 1
           fi
+          if [[ $SYNC_DEPLOY_KEY =~ ^[[:space:]]*(ssh-|ecdsa-|sk-) ]]; then
+            echo "::error::SYNC_DEPLOY_KEY holds a public key: the .pub file belongs under Deploy keys, the secret needs the private key file"
+            exit 1
+          fi
+          if [ "$(wc -l <<<"$SYNC_DEPLOY_KEY")" -lt 3 ]; then
+            echo "::error::SYNC_DEPLOY_KEY is on one line: its line breaks were lost when copying. Set it again straight from the key file (e.g. wl-copy < sync_deploy_key)"
+            exit 1
+          fi
           key="$RUNNER_TEMP/sync_deploy_key"
           (umask 077 && printf '%s\n' "$SYNC_DEPLOY_KEY" > "$key")
           if ! public=$(ssh-keygen -y -P '' -f "$key" 2>/dev/null); then
             rm -f "$key"
-            echo "::error::SYNC_DEPLOY_KEY is not an OpenSSH private key without passphrase (the .pub file belongs under Deploy keys, not in the secret)"
+            echo "::error::SYNC_DEPLOY_KEY is not an OpenSSH private key without passphrase (paste the whole private key file)"
             exit 1
           fi
           rm -f "$key"
