@@ -1,10 +1,11 @@
-# Builds a signed APK on every push to master (including merged pull requests)
-# and publishes it as a GitHub pre-release, for Obtainium to pick up.
+# Builds a signed APK on every push to master (merged pull requests and the
+# upstream sync included) and publishes it as a GitHub pre-release, for
+# Obtainium to pick up. A push that changes nothing outside .github since the
+# last pre-release publishes nothing; "Run workflow" always builds.
 #
 # Repository secrets:
 #   EASYSPOT_KEYSTORE_BASE64    release keystore (PKCS12), base64-encoded
 #   EASYSPOT_KEYSTORE_PASSWORD  keystore and key password
-#   EASYSPOT_KEY_ALIAS          key alias
 #
 # Updates only install over an APK signed with the same key, so the job refuses
 # to publish an APK signed with any other certificate than EXPECTED_CERT_SHA256.
@@ -23,12 +24,43 @@ concurrency:
   group: prerelease
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
 env:
   EXPECTED_CERT_SHA256: 1bd1d0d250aaaf53fd5ed1094632d428477d0c22c01d080aa6267d570dd02702
+  KEY_ALIAS: easyspot
   KEEP_PRERELEASES: 10
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compare with the last pre-release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$previous" ] &&
+             git rev-parse -q --verify "refs/tags/$previous^{commit}" >/dev/null &&
+             git diff --quiet "$previous" "$GITHUB_SHA" -- . ':(exclude).github'; then
+            echo "::notice::Nothing changed outside .github since $previous: no new pre-release"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   apk:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -74,7 +106,6 @@ jobs:
       - name: Build
         env:
           KEYSTORE_PASSWORD: ${{ secrets.EASYSPOT_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.EASYSPOT_KEY_ALIAS }}
         run: |
           ./gradlew --no-daemon assembleRelease \
             -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.jks" \
@@ -88,14 +119,17 @@ jobs:
           CODE: ${{ steps.version.outputs.code }}
         run: |
           apk=app/build/outputs/apk/release/app-release.apk
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d |
+            grep -v -- '-rc' | sort -V | tail -n 1)
           "$tools/aapt2" dump badging "$apk" | head -n 1 | tee badging.txt
           grep -q "versionCode='$CODE' versionName='$NAME'" badging.txt || {
             echo "::error::APK version is not $NAME ($CODE)"; exit 1; }
-          cert=$("$tools/apksigner" verify --print-certs "$apk" |
-            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$cert" != "$EXPECTED_CERT_SHA256" ]; then
-            echo "::error::APK signed with $cert, expected $EXPECTED_CERT_SHA256"
+          # "Signer #1 certificate SHA-256 digest: ..." up to build-tools 36,
+          # "V2 Signer: certificate SHA-256 digest: ..." from 37 on.
+          certs=$("$tools/apksigner" verify --print-certs "$apk" |
+            sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u)
+          if [ "$certs" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK signed with '${certs//$'\n'/, }', expected $EXPECTED_CERT_SHA256"
             exit 1
           fi
           mkdir dist
@@ -110,9 +144,12 @@ jobs:
           {
             echo "Built from ${GITHUB_SHA::7} on \`$GITHUB_REF_NAME\`."
             echo
-            if [ -n "$previous" ] && git rev-parse -q --verify "refs/tags/$previous" >/dev/null; then
+            if [ -n "$previous" ] && git rev-parse -q --verify "refs/tags/$previous^{commit}" >/dev/null; then
+              # The sync rebuilds master, so the previous release need not be an
+              # ancestor: list only commits whose changes it did not have.
               echo "Changes since $previous:"
-              git log --no-merges --format='- %s (%h)' "$previous..$GITHUB_SHA"
+              git log --no-merges --cherry-pick --right-only --format='- %s (%h)' \
+                "$previous...$GITHUB_SHA"
             else
               echo "Latest changes:"
               git log --no-merges --format='- %s (%h)' -n 10 "$GITHUB_SHA"
