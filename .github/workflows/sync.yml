@@ -1,0 +1,113 @@
+# Keeps master = upstream + this fork's changes. Every hour it checks upstream;
+# when upstream has new commits, master is rebuilt on top of them with
+# .github/scripts/rebuild-on-upstream.sh (own commits replayed, merged
+# branches merged again; no other branch is ever pushed) and force-pushed.
+# That push starts "Pre-release APK" like any other push to master.
+#
+# A conflict fails the run (GitHub emails the failure) and leaves master as it
+# was: rebuild it locally with the same script, push, and the next run goes on.
+#
+# The push uses a deploy key with write access, because the GITHUB_TOKEN may
+# not push commits that touch .github/workflows, and its pushes would not
+# start the pre-release build.
+#
+# Repository secret:
+#   SYNC_DEPLOY_KEY   private half of a deploy key with write access
+#
+# GitHub disables scheduled workflows of public repositories after 60 days
+# without activity, so after KEEPALIVE_DAYS without a commit on master the
+# sync rebuilds it anyway (new commit dates, same content). The pre-release
+# workflow publishes nothing for such a push.
+
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild master even if upstream has not changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+env:
+  UPSTREAM_URL: https://github.com/EasySpotApp/EasySpot.git
+  UPSTREAM_BRANCH: master
+  BRANCH: master
+  KEEPALIVE_DAYS: 30
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the deploy key
+        env:
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+        run: |
+          if [ -z "$SYNC_DEPLOY_KEY" ]; then
+            echo "::error::Repository secret SYNC_DEPLOY_KEY is not set"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Fetch upstream
+        run: |
+          git fetch --no-tags "$UPSTREAM_URL" \
+            "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
+
+      - name: Decide
+        id: decide
+        env:
+          FORCE: ${{ inputs.rebuild }}
+        run: |
+          upstream=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          age_days=$(( ($(date +%s) - $(git log -1 --format=%ct HEAD)) / 86400 ))
+          if ! git merge-base --is-ancestor "$upstream" HEAD; then
+            reason="upstream has new commits (now at ${upstream:0:7})"
+          elif [ "$FORCE" = true ]; then
+            reason="rebuild requested"
+          elif [ "$age_days" -ge "$KEEPALIVE_DAYS" ]; then
+            reason="no commit on $BRANCH for $age_days days (keeps the schedule enabled)"
+          else
+            echo "Up to date with upstream ${upstream:0:7}"
+            exit 0
+          fi
+          echo "Rebuilding: $reason"
+          echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          echo "old=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild on upstream
+        if: steps.decide.outputs.rebuild == 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Run a copy: the rebuild checks out upstream, which lacks the script.
+          cp .github/scripts/rebuild-on-upstream.sh "$RUNNER_TEMP/"
+          bash "$RUNNER_TEMP/rebuild-on-upstream.sh" "upstream/$UPSTREAM_BRANCH"
+          echo "### Rebuilt $BRANCH" >> "$GITHUB_STEP_SUMMARY"
+          git log --first-parent --format='- %h %s' "upstream/$UPSTREAM_BRANCH..HEAD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push
+        if: steps.decide.outputs.rebuild == 'true'
+        env:
+          OLD: ${{ steps.decide.outputs.old }}
+        run: |
+          # Only this branch, and only if nobody pushed to it meanwhile.
+          git push --force-with-lease="refs/heads/$BRANCH:$OLD" origin "HEAD:refs/heads/$BRANCH"
