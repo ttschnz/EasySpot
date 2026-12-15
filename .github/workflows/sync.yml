@@ -53,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check the deploy key
+        id: key
         env:
           SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
         run: |
@@ -60,12 +61,36 @@ jobs:
             echo "::error::Repository secret SYNC_DEPLOY_KEY is not set"
             exit 1
           fi
+          if [[ $SYNC_DEPLOY_KEY == *$'\r'* ]]; then
+            echo "::error::SYNC_DEPLOY_KEY has Windows line endings (CR LF): set it again with LF line endings"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/sync_deploy_key"
+          (umask 077 && printf '%s\n' "$SYNC_DEPLOY_KEY" > "$key")
+          if ! public=$(ssh-keygen -y -P '' -f "$key" 2>/dev/null); then
+            rm -f "$key"
+            echo "::error::SYNC_DEPLOY_KEY is not an OpenSSH private key without passphrase (the .pub file belongs under Deploy keys, not in the secret)"
+            exit 1
+          fi
+          rm -f "$key"
+          fingerprint=$(ssh-keygen -lf - <<<"$public" | cut -d' ' -f2)
+          echo "Deploy key $fingerprint"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
+        id: checkout
         with:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
           ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Explain a failed checkout
+        if: failure() && steps.checkout.outcome == 'failure'
+        env:
+          FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
+        run: |
+          echo "::error::GitHub refused the deploy key $FINGERPRINT: add its public half under Settings > Deploy keys, with write access"
+          exit 1
 
       - name: Fetch upstream
         run: |
