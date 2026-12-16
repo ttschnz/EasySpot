@@ -24,6 +24,7 @@ import android.os.Build
 import dev.rikka.tools.refine.Refine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import timber.log.Timber
 import xyz.ggorg.easyspot.shizuku.SystemServiceHelper
 
 class SoftApStateListener(
@@ -35,8 +36,6 @@ class SoftApStateListener(
 
     fun register() {
         if (isRegistered) return
-
-        isRegistered = true
 
         wifiManager = IWifiManager.Stub.asInterface(SystemServiceHelper.getSystemService("wifi"))
 
@@ -51,6 +50,8 @@ class SoftApStateListener(
         } catch (_: NoSuchMethodException) {
             wifiManager?.registerSoftApCallback(Binder(), this)
         }
+
+        isRegistered = true
     }
 
     override fun onStateChanged(state: SoftApState?) {
@@ -112,11 +113,16 @@ class SoftApStateListener(
 
         isRegistered = false
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            wifiManager?.unregisterSoftApCallback(this)
-        } else {
-            @Suppress("DEPRECATION")
-            wifiManager?.unregisterSoftApCallback(this.hashCode())
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                wifiManager?.unregisterSoftApCallback(this)
+            } else {
+                @Suppress("DEPRECATION")
+                wifiManager?.unregisterSoftApCallback(this.hashCode())
+            }
+        } catch (e: Exception) {
+            // Called because Shizuku stopped: the call goes through it.
+            Timber.d("Could not unregister the hotspot callback: ${e.message}")
         }
     }
 }

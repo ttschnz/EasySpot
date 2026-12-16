@@ -50,7 +50,10 @@ class SoftApController(
         exemptFromEntitlementCheck: Boolean = false,
         shouldShowEntitlementUi: Boolean = true,
     ): Boolean {
-        if (softApState.value != WifiManagerHidden.WIFI_AP_STATE_DISABLED) {
+        // FAILED stays until the next start
+        if (softApState.value != WifiManagerHidden.WIFI_AP_STATE_DISABLED &&
+            softApState.value != WifiManagerHidden.WIFI_AP_STATE_FAILED
+        ) {
             return false
         }
 

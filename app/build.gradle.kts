@@ -57,4 +57,7 @@ dependencies {
     ktlintRuleset(libs.ktlint.compose)
     implementation(libs.refine.runtime)
     testImplementation(libs.junit)
+    testCompileOnly(project(":hiddenapi"))
+    // android.jar only has stubs of it
+    testImplementation(libs.org.json)
 }
