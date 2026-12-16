@@ -1,8 +1,6 @@
 package xyz.ggorg.easyspot.service.server
 
 import android.Manifest
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
@@ -14,18 +12,15 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.wifi.WifiManagerHidden
 import android.os.Build
 import androidx.annotation.RequiresPermission
-import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -34,23 +29,27 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
-import xyz.ggorg.easyspot.R
 import xyz.ggorg.easyspot.service.network.NetworkMonitor
-import xyz.ggorg.easyspot.service.softap.shizuku.SoftApController
+import xyz.ggorg.easyspot.service.softap.HotspotResult
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class GattServer(
     private val context: Context,
-    private val softApController: SoftApController,
     private val softApState: StateFlow<Int>,
     private val networkMonitor: NetworkMonitor,
+    private val switchHotspot: suspend (clientName: String?, enabled: Boolean) -> HotspotResult,
 ) {
     companion object {
-        const val EVENT_CHANNEL_ID = "HotspotEventChannel"
-
         // How long to wait for the stack to send a notification before the next
         private const val NOTIFICATION_TIMEOUT_MS = 1000L
+
+        // A client gives up on a write after 30 s
+        private const val WRITE_RESPONSE_TIMEOUT_MS = 25_000L
+
+        // ATT application error. Not GATT_FAILURE: it does not fit the one byte
+        // that is sent and would arrive as "invalid handle".
+        private const val WRITE_FAILED = 0x80
     }
 
     private var gattServer: BluetoothGattServer? = null
@@ -72,18 +71,6 @@ class GattServer(
 
     @Volatile
     private var notificationSent: CompletableDeferred<Int>? = null
-
-    init {
-        ContextCompat
-            .getSystemService(context, NotificationManager::class.java)
-            ?.createNotificationChannel(
-                NotificationChannel(
-                    EVENT_CHANNEL_ID,
-                    context.getString(R.string.gattserver_notification_channel),
-                    NotificationManager.IMPORTANCE_HIGH,
-                ),
-            )
-    }
 
     private val callback =
         object : BluetoothGattServerCallback() {
@@ -140,58 +127,30 @@ class GattServer(
                         else -> null
                     }
 
-                val result =
-                    if (newHotspotState != null) {
-                        if (
-                            ActivityCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.POST_NOTIFICATIONS,
-                            ) == PackageManager.PERMISSION_GRANTED
-                        ) {
-                            with(NotificationManagerCompat.from(context)) {
-                                notify(
-                                    System.currentTimeMillis().toInt(),
-                                    NotificationCompat
-                                        .Builder(context, EVENT_CHANNEL_ID)
-                                        .apply {
-                                            setSmallIcon(R.drawable.ic_launcher_foreground)
-                                            setContentTitle(context.getString(R.string.app_name))
-                                            setContentText(
-                                                context.getString(
-                                                    if (newHotspotState) {
-                                                        R.string.gattserver_notification_enabled
-                                                    } else {
-                                                        R.string.gattserver_notification_disabled
-                                                    },
-                                                    device?.name ?: device?.address,
-                                                ),
-                                            )
-                                            setPriority(NotificationCompat.PRIORITY_HIGH)
-                                            setAutoCancel(true)
-                                        }.build(),
-                                )
-                            }
-                        }
+                if (newHotspotState == null) {
+                    if (responseNeeded) respondToWrite(device, requestId, WRITE_FAILED)
+                    return
+                }
 
-                        when (newHotspotState) {
-                            true -> softApController.startSoftAp()
-                            false -> softApController.stopSoftAp()
-                        }
-                    } else {
-                        false
+                // Answers once the hotspot switched: not on this thread, which
+                // delivers all other requests too.
+                coroutineScope?.launch {
+                    val switching =
+                        async { switchHotspot(device?.name ?: device?.address, newHotspotState) }
+                    val result = withTimeoutOrNull(WRITE_RESPONSE_TIMEOUT_MS) { switching.await() }
+                    if (responseNeeded) {
+                        respondToWrite(
+                            device,
+                            requestId,
+                            if (result ==
+                                HotspotResult.OK
+                            ) {
+                                BluetoothGatt.GATT_SUCCESS
+                            } else {
+                                WRITE_FAILED
+                            },
+                        )
                     }
-
-                if (responseNeeded) {
-                    Timber.d("Responding to write request")
-                    gattServer!!.sendResponse(
-                        device,
-                        requestId,
-                        BluetoothGatt.GATT_SUCCESS,
-                        0,
-                        byteArrayOf(if (result) 0x01 else 0x00),
-                    )
-                } else {
-                    Timber.d("No response needed for write request")
                 }
             }
 
@@ -324,6 +283,15 @@ class GattServer(
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun respondToWrite(
+        device: BluetoothDevice?,
+        requestId: Int,
+        status: Int,
+    ) {
+        gattServer?.sendResponse(device, requestId, status, 0, null)
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun sendReadResponse(
         device: BluetoothDevice?,
         requestId: Int,
@@ -361,9 +329,9 @@ class GattServer(
     /** Follows the mobile network only while somebody subscribed to it. */
     private fun updateNetworkMonitor() {
         if (subscribedDevices[HotspotProfile.NETWORK_CHARACTERISTIC_UUID].isNullOrEmpty()) {
-            networkMonitor.stop()
+            networkMonitor.stop(this)
         } else {
-            networkMonitor.start()
+            networkMonitor.start(this)
         }
     }
 
@@ -510,7 +478,7 @@ class GattServer(
         coroutineScope?.cancel()
         coroutineScope = null
         subscribedDevices.values.forEach { it.clear() }
-        networkMonitor.stop()
+        networkMonitor.stop(this)
         gattServer?.close()
         gattServer = null
 

@@ -21,7 +21,8 @@ import timber.log.Timber
 
 /**
  * Follows the signal and network type of the phone's mobile data connection
- * while started, for the network characteristic.
+ * while somebody uses it, for the network characteristic and the classic
+ * Bluetooth service.
  *
  * The signal strength needs no permission. The network type comes from the
  * display info (what the status bar shows, including 5G on top of LTE) where
@@ -37,13 +38,17 @@ class NetworkMonitor(
     /** The network while started, [NetworkInfo.UNKNOWN] while stopped. */
     val info: StateFlow<NetworkInfo> = mutableInfo.asStateFlow()
 
+    /** Who started it and has not stopped it yet. */
+    private val users = mutableSetOf<Any>()
     private var telephony: TelephonyManager? = null
     private val callbacks = mutableListOf<TelephonyCallback>()
     private var signalStrength: SignalStrength? = null
     private var displayInfo: TelephonyDisplayInfo? = null
 
+    /** Follows the network until every [user] that started it has stopped it. */
     @Synchronized
-    fun start() {
+    fun start(user: Any) {
+        users.add(user)
         if (telephony != null) return
         val manager = dataTelephonyManager() ?: return
         telephony = manager
@@ -57,7 +62,9 @@ class NetworkMonitor(
     }
 
     @Synchronized
-    fun stop() {
+    fun stop(user: Any) {
+        users.remove(user)
+        if (users.isNotEmpty()) return
         val manager = telephony ?: return
         callbacks.forEach { manager.unregisterTelephonyCallback(it) }
         callbacks.clear()

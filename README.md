@@ -61,6 +61,36 @@ default.
 Implementation details can be found in [
 `xyz.ggorg.easyspot.service.server`](./app/src/main/java/xyz/ggorg/easyspot/service/server).
 
+## Classic Bluetooth API
+
+The app also offers the same over classic Bluetooth (RFCOMM), to paired devices only and always
+encrypted. Computers connect to a paired phone this way in about a second, while some take long or
+fail over BLE. It needs no advertising.
+
+- Service UUID: `b3c1f0a4-6f0e-4d0b-9a53-5b1d6a7c2e10` (look up the channel over SDP on every
+  connection, it changes)
+- Messages: one JSON object per line, in UTF-8. Ignore types and fields you do not know.
+- The phone sends its state on connection and whenever it changes:
+    ```json
+    {"type":"state","protocol":1,"hotspot":"on","problem":null,"network":{"level":3,"type":13,"override":0}}
+    ```
+    - `hotspot`: `on`, `off`, `turning-on`, `turning-off`, or `unknown` while there is a problem
+    - `problem`: why the hotspot cannot be switched now (`shizuku-not-running`,
+      `shizuku-no-permission`), or `null`
+    - `network`: the fields of the BLE network characteristic
+- To turn the hotspot on or off, send `set` with a number of your choice as the `id`. The phone
+  answers once the hotspot is in that state, or with the reason it is not (a `problem`, or
+  `hotspot-failed`):
+    ```json
+    {"type":"set","id":1,"hotspot":true}
+    {"type":"result","id":1,"ok":true}
+    {"type":"result","id":1,"ok":false,"error":"shizuku-not-running"}
+    ```
+- A device has one connection at a time: a new one replaces the old one.
+
+Unlike the BLE service, this one also runs while Shizuku does not, so that clients can tell what is
+wrong.
+
 ## License and Credits
 
 This project is licensed under the [GNU GPL v3](./LICENSE).
