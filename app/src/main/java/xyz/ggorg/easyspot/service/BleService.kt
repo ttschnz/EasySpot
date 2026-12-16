@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import timber.log.Timber
 import xyz.ggorg.easyspot.R
+import xyz.ggorg.easyspot.service.network.NetworkMonitor
 import xyz.ggorg.easyspot.service.server.Advertiser
 import xyz.ggorg.easyspot.service.server.GattServer
 import xyz.ggorg.easyspot.service.softap.shizuku.SoftApController
@@ -73,7 +74,13 @@ class BleService : Service() {
 
         settingsDataStore = SettingsDataStore(this)
         bluetoothStateReceiver = BluetoothStateReceiver(this)
-        bluetoothGattServer = GattServer(this, softApController, softApEnabledState.asStateFlow())
+        bluetoothGattServer =
+            GattServer(
+                this,
+                softApController,
+                softApEnabledState.asStateFlow(),
+                NetworkMonitor(this),
+            )
         bluetoothLeAdvertiser = Advertiser(this)
         shizukuStateReceiver = ShizukuStateReceiver(this)
     }

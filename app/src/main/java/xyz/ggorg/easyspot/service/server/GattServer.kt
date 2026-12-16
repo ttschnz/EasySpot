@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManagerHidden
@@ -21,6 +22,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,17 +30,27 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import xyz.ggorg.easyspot.R
+import xyz.ggorg.easyspot.service.network.NetworkMonitor
 import xyz.ggorg.easyspot.service.softap.shizuku.SoftApController
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class GattServer(
     private val context: Context,
     private val softApController: SoftApController,
     private val softApState: StateFlow<Int>,
+    private val networkMonitor: NetworkMonitor,
 ) {
     companion object {
         const val EVENT_CHANNEL_ID = "HotspotEventChannel"
+
+        // How long to wait for the stack to send a notification before the next
+        private const val NOTIFICATION_TIMEOUT_MS = 1000L
     }
 
     private var gattServer: BluetoothGattServer? = null
@@ -46,9 +58,20 @@ class GattServer(
     private val bluetoothManager: BluetoothManager? =
         ContextCompat.getSystemService(context, BluetoothManager::class.java)
 
-    private var subscribedDevices = mutableSetOf<BluetoothDevice>()
+    // Devices subscribed to notifications, per characteristic
+    private val subscribedDevices =
+        ConcurrentHashMap<UUID, MutableSet<BluetoothDevice>>().apply {
+            put(HotspotProfile.CHARACTERISTIC_UUID, ConcurrentHashMap.newKeySet())
+            put(HotspotProfile.NETWORK_CHARACTERISTIC_UUID, ConcurrentHashMap.newKeySet())
+        }
 
-    private val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var coroutineScope: CoroutineScope? = null
+
+    // One notification at a time: the stack refuses another until the last is sent.
+    private val notificationMutex = Mutex()
+
+    @Volatile
+    private var notificationSent: CompletableDeferred<Int>? = null
 
     init {
         ContextCompat
@@ -79,6 +102,11 @@ class GattServer(
                     }
 
                 Timber.d("Device ${device?.address}: $state")
+
+                if (newState == BluetoothProfile.STATE_DISCONNECTED && device != null) {
+                    subscribedDevices.values.forEach { it.remove(device) }
+                    updateNetworkMonitor()
+                }
             }
 
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -174,28 +202,54 @@ class GattServer(
                 offset: Int,
                 characteristic: BluetoothGattCharacteristic?,
             ) {
-                if (characteristic?.uuid != HotspotProfile.CHARACTERISTIC_UUID) {
-                    Timber.w("Unknown characteristic write request: ${characteristic?.uuid}")
-                    return
-                }
+                val value =
+                    when (characteristic?.uuid) {
+                        HotspotProfile.CHARACTERISTIC_UUID -> {
+                            hotspotValue(softApState.value)
+                        }
 
-                Timber.d(
-                    "Characteristic ${characteristic.uuid} read by ${device?.address} (${device?.name})",
-                )
+                        HotspotProfile.NETWORK_CHARACTERISTIC_UUID -> {
+                            networkMonitor.current().toBytes()
+                        }
 
-                val hotspotState =
-                    when (softApState.value) {
-                        WifiManagerHidden.WIFI_AP_STATE_ENABLED -> true
-                        else -> false
+                        else -> {
+                            null
+                        }
                     }
 
-                gattServer!!.sendResponse(
-                    device,
-                    requestId,
-                    BluetoothGatt.GATT_SUCCESS,
-                    0,
-                    byteArrayOf(if (hotspotState) 0x01 else 0x00),
-                )
+                if (value == null) {
+                    Timber.w("Unknown characteristic read request: ${characteristic?.uuid}")
+                } else {
+                    Timber.d(
+                        "Characteristic ${characteristic?.uuid} read by ${device?.address} (${device?.name})",
+                    )
+                }
+
+                sendReadResponse(device, requestId, offset, value)
+            }
+
+            @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            override fun onDescriptorReadRequest(
+                device: BluetoothDevice?,
+                requestId: Int,
+                offset: Int,
+                descriptor: BluetoothGattDescriptor?,
+            ) {
+                // Some clients (Windows) read the client configuration before
+                // they use a characteristic; without an answer they time out.
+                val subscribers = subscribersOf(descriptor)
+                val value =
+                    when {
+                        subscribers == null -> null
+                        device in subscribers -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                    }
+
+                if (value == null) {
+                    Timber.w("Unknown descriptor read request: ${descriptor?.uuid}")
+                }
+
+                sendReadResponse(device, requestId, offset, value)
             }
 
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -208,24 +262,39 @@ class GattServer(
                 offset: Int,
                 value: ByteArray?,
             ) {
-                if (descriptor?.characteristic?.uuid != HotspotProfile.CHARACTERISTIC_UUID) {
+                val subscribers = subscribersOf(descriptor)
+                if (subscribers == null) {
                     Timber.w("Unknown descriptor write request: ${descriptor?.uuid}")
+                    if (responseNeeded) {
+                        gattServer?.sendResponse(
+                            device,
+                            requestId,
+                            BluetoothGatt.GATT_WRITE_NOT_PERMITTED,
+                            0,
+                            null,
+                        )
+                    }
                     return
                 }
 
+                val characteristicUuid = descriptor?.characteristic?.uuid
                 when {
                     value?.contentEquals(
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE,
                     ) == true -> {
-                        Timber.d("Device ${device?.address} subscribed to notifications")
-                        device?.let { subscribedDevices.add(it) }
+                        Timber.d(
+                            "Device ${device?.address} subscribed to notifications of $characteristicUuid",
+                        )
+                        device?.let { subscribers.add(it) }
                     }
 
                     value?.contentEquals(
                         BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE,
                     ) == true -> {
-                        Timber.d("Device ${device?.address} unsubscribed from notifications")
-                        device?.let { subscribedDevices.remove(it) }
+                        Timber.d(
+                            "Device ${device?.address} unsubscribed from notifications of $characteristicUuid",
+                        )
+                        device?.let { subscribers.remove(it) }
                     }
 
                     else -> {
@@ -233,11 +302,113 @@ class GattServer(
                     }
                 }
 
+                updateNetworkMonitor()
+
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                 }
             }
+
+            override fun onNotificationSent(
+                device: BluetoothDevice?,
+                status: Int,
+            ) {
+                notificationSent?.complete(status)
+            }
         }
+
+    /** The subscribers of the characteristic whose client configuration this is. */
+    private fun subscribersOf(descriptor: BluetoothGattDescriptor?): MutableSet<BluetoothDevice>? {
+        if (descriptor?.uuid != HotspotProfile.DESCRIPTOR_UUID) return null
+        return subscribedDevices[descriptor.characteristic?.uuid]
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun sendReadResponse(
+        device: BluetoothDevice?,
+        requestId: Int,
+        offset: Int,
+        value: ByteArray?,
+    ) {
+        val server = gattServer ?: return
+        when {
+            value == null -> {
+                server.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_READ_NOT_PERMITTED,
+                    0,
+                    null,
+                )
+            }
+
+            offset > value.size -> {
+                server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, 0, null)
+            }
+
+            else -> {
+                server.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    offset,
+                    value.copyOfRange(offset, value.size),
+                )
+            }
+        }
+    }
+
+    /** Follows the mobile network only while somebody subscribed to it. */
+    private fun updateNetworkMonitor() {
+        if (subscribedDevices[HotspotProfile.NETWORK_CHARACTERISTIC_UUID].isNullOrEmpty()) {
+            networkMonitor.stop()
+        } else {
+            networkMonitor.start()
+        }
+    }
+
+    private fun hotspotValue(state: Int): ByteArray =
+        byteArrayOf(if (state == WifiManagerHidden.WIFI_AP_STATE_ENABLED) 0x01 else 0x00)
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun notifySubscribers(
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ) {
+        for (device in subscribedDevices[characteristic.uuid].orEmpty()) {
+            notificationMutex.withLock {
+                val server = gattServer ?: return
+                val sent = CompletableDeferred<Int>()
+                notificationSent = sent
+                val started =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        server.notifyCharacteristicChanged(device, characteristic, false, value) ==
+                            BluetoothStatusCodes.SUCCESS
+                    } else {
+                        notifyCharacteristicChangedLegacy(server, device, characteristic, value)
+                    }
+                if (started) {
+                    withTimeoutOrNull(NOTIFICATION_TIMEOUT_MS) { sent.await() }
+                } else {
+                    Timber.w("Could not notify ${device.address} of ${characteristic.uuid}")
+                }
+                notificationSent = null
+            }
+        }
+    }
+
+    // Android 12 and 12L: the value goes through the characteristic.
+    @Suppress("DEPRECATION")
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun notifyCharacteristicChangedLegacy(
+        server: BluetoothGattServer,
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ): Boolean {
+        characteristic.value = value
+        return server.notifyCharacteristicChanged(device, characteristic, false)
+    }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun start(
@@ -263,11 +434,21 @@ class GattServer(
                         BluetoothGattCharacteristic.PERMISSION_READ
                 }
             }
-        val descriptor =
-            BluetoothGattDescriptor(
-                HotspotProfile.DESCRIPTOR_UUID,
-                permissions,
-            )
+
+        val readPermission =
+            when {
+                encryption && mitmProtection -> {
+                    BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED_MITM
+                }
+
+                encryption -> {
+                    BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED
+                }
+
+                else -> {
+                    BluetoothGattCharacteristic.PERMISSION_READ
+                }
+            }
 
         val characteristic =
             BluetoothGattCharacteristic(
@@ -278,7 +459,17 @@ class GattServer(
                     BluetoothGattCharacteristic.PROPERTY_NOTIFY,
                 permissions,
             ).apply {
-                addDescriptor(descriptor)
+                addDescriptor(BluetoothGattDescriptor(HotspotProfile.DESCRIPTOR_UUID, permissions))
+            }
+
+        val networkCharacteristic =
+            BluetoothGattCharacteristic(
+                HotspotProfile.NETWORK_CHARACTERISTIC_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                readPermission,
+            ).apply {
+                addDescriptor(BluetoothGattDescriptor(HotspotProfile.DESCRIPTOR_UUID, permissions))
             }
 
         val service =
@@ -287,42 +478,25 @@ class GattServer(
                 BluetoothGattService.SERVICE_TYPE_PRIMARY,
             ).apply {
                 addCharacteristic(characteristic)
+                addCharacteristic(networkCharacteristic)
             }
 
         gattServer?.addService(service)
 
-        coroutineScope.launch {
+        // A new scope for each start: stop() cancels the previous one.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        coroutineScope = scope
+
+        scope.launch {
             softApState.collectLatest { state ->
-                val hotspotState =
-                    when (state) {
-                        WifiManagerHidden.WIFI_AP_STATE_ENABLED -> true
-                        else -> false
-                    }
+                Timber.d("Notifying subscribers of hotspot state: $state")
+                notifySubscribers(characteristic, hotspotValue(state))
+            }
+        }
 
-                for (device in subscribedDevices) {
-                    Timber.d(
-                        "Notifying device ${device.address} of hotspot state change: $hotspotState",
-                    )
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gattServer?.notifyCharacteristicChanged(
-                            device,
-                            characteristic,
-                            false,
-                            byteArrayOf(if (hotspotState) 0x01 else 0x00),
-                        )
-                    } else {
-                        @Suppress("DEPRECATION")
-                        {
-                            characteristic.value = byteArrayOf(if (hotspotState) 0x01 else 0x00)
-                            gattServer?.notifyCharacteristicChanged(
-                                device,
-                                characteristic,
-                                false,
-                            )
-                        }
-                    }
-                }
+        scope.launch {
+            networkMonitor.info.collect { info ->
+                notifySubscribers(networkCharacteristic, info.toBytes())
             }
         }
 
@@ -333,7 +507,10 @@ class GattServer(
     fun stop() {
         if (gattServer == null) return
 
-        coroutineScope.cancel()
+        coroutineScope?.cancel()
+        coroutineScope = null
+        subscribedDevices.values.forEach { it.clear() }
+        networkMonitor.stop()
         gattServer?.close()
         gattServer = null
 
