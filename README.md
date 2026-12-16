@@ -39,6 +39,20 @@ This app exposes a BLE GATT service to allow remote control of the hotspot.
 - Status characteristic UUID: `47436878-5308-40f9-9c29-82c2cb87f595`
     - Properties: Write, Read, Notify
     - Values: `[0x00]` (hotspot off), `[0x01]` (hotspot on)
+- Network characteristic UUID: `d14b185a-14ad-4470-a3b9-76b2ac5a9822`
+    - Properties: Read, Notify
+    - Value: the phone's mobile network as its status bar shows it, one byte per field:
+        1. format version: `0x01`
+        2. signal level: `0` (none) to `4` (full)
+        3. network type of the mobile data connection, an Android
+           [`TelephonyManager.NETWORK_TYPE_*`](https://developer.android.com/reference/android/telephony/TelephonyManager#NETWORK_TYPE_UNKNOWN)
+           value: `13` LTE, `20` 5G, `0` unknown or no service
+        4. override network type, an Android
+           [`TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_*`](https://developer.android.com/reference/android/telephony/TelephonyDisplayInfo#OVERRIDE_NETWORK_TYPE_NONE)
+           value: `3` when the phone shows 5G on top of LTE, `0` for none
+    - Later versions only append fields: read the ones you know and ignore the rest.
+    - The app follows the network only while a client is subscribed to notifications. Clients
+      that do not know this characteristic are not affected by it.
 
 The app's settings (gear icon in the top right) allow you to configure the security options (
 encryption, MITM protection) - it's set to encrypted (pairing required) without MITM protection by
