@@ -1,11 +1,21 @@
-# Keeps master = upstream + this fork's changes. Every hour it checks upstream;
-# when upstream has new commits, master is rebuilt on top of them with
-# .github/scripts/rebuild-on-upstream.sh (own commits replayed, merged
-# branches merged again; no other branch is ever pushed) and force-pushed.
-# That push starts "Pre-release APK" like any other push to master.
+# Keeps master = upstream + this fork's own commits + its feature branches.
+# Every hour it checks upstream and the branches listed in FEATURES; when
+# upstream has new commits, or a feature branch has, master is rebuilt with
+# .github/scripts/rebuild-on-upstream.sh and force-pushed:
+#   upstream, then master's own commits replayed (the workflows), then one
+#   merge per feature branch at its current tip, in the order listed.
+# Each feature lives on its own branch, based on upstream, so it stays
+# independent of the others and can go upstream as a pull request on its own.
+# Only master is ever pushed; feature branches are only read. The push starts
+# "Pre-release APK" like any other push to master.
+#
+# To add a feature: push its branch, add it to FEATURES. To drop one: remove
+# it from FEATURES. A push to a feature branch is picked up within the hour
+# (or at once with "Run workflow"): this workflow only runs from master.
 #
 # A conflict fails the run (GitHub emails the failure) and leaves master as it
-# was: rebuild it locally with the same script, push, and the next run goes on.
+# was. Rebase the feature branch on upstream, or rebuild master locally with
+# the same script and push; the next run goes on from there.
 #
 # The push uses a deploy key with write access, because the GITHUB_TOKEN may
 # not push commits that touch .github/workflows, and its pushes would not
@@ -46,6 +56,10 @@ env:
   UPSTREAM_URL: https://github.com/EasySpotApp/EasySpot.git
   UPSTREAM_BRANCH: master
   BRANCH: master
+  # Branches of this fork merged into master, in this order
+  FEATURES: >-
+    feature/shizuku-compatible-providers
+    feature/network-info
   KEEPALIVE_DAYS: 30
 
 jobs:
@@ -104,10 +118,11 @@ jobs:
           echo "::error::GitHub refused the deploy key $FINGERPRINT: add its public half under Settings > Deploy keys, with write access"
           exit 1
 
-      - name: Fetch upstream
+      - name: Fetch upstream and the feature branches
         run: |
           git fetch --no-tags "$UPSTREAM_URL" \
             "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
+          git fetch --no-tags --prune origin "+refs/heads/*:refs/remotes/origin/*"
 
       - name: Decide
         id: decide
@@ -116,33 +131,68 @@ jobs:
         run: |
           upstream=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
           age_days=$(( ($(date +%s) - $(git log -1 --format=%ct HEAD)) / 86400 ))
+          read -r -a features <<<"$FEATURES"
+          # Feature branches merged by an earlier rebuild
+          mapfile -t merged < <(git log --first-parent --merges \
+            --format='%(trailers:key=Feature-Branch,valueonly)' "upstream/$UPSTREAM_BRANCH..HEAD" | sed '/^$/d')
+          reasons=() always=false
           if ! git merge-base --is-ancestor "$upstream" HEAD; then
-            reason="upstream has new commits (now at ${upstream:0:7})"
-          elif [ "$FORCE" = true ]; then
-            reason="rebuild requested"
-          elif [ "$age_days" -ge "$KEEPALIVE_DAYS" ]; then
-            reason="no commit on $BRANCH for $age_days days (keeps the schedule enabled)"
-          else
-            echo "Up to date with upstream ${upstream:0:7}"
+            reasons+=("upstream has new commits (now at ${upstream:0:7})") always=true
+          fi
+          if [ "$FORCE" = true ]; then
+            reasons+=("rebuild requested") always=true
+          fi
+          if [ "$age_days" -ge "$KEEPALIVE_DAYS" ]; then
+            reasons+=("no commit on $BRANCH for $age_days days (keeps the schedule enabled)") always=true
+          fi
+          for name in "${features[@]}"; do
+            if ! tip=$(git rev-parse -q --verify "refs/remotes/origin/$name"); then
+              echo "::warning::Feature branch $name does not exist: remove it from FEATURES"
+            elif ! git merge-base --is-ancestor "$tip" HEAD; then
+              reasons+=("$name has new commits (now at ${tip:0:7})")
+            fi
+          done
+          for name in "${merged[@]}"; do
+            if [[ " ${features[*]} " != *" $name "* ]]; then
+              reasons+=("$name is no longer in FEATURES")
+            fi
+          done
+          if [ ${#reasons[@]} -eq 0 ]; then
+            echo "Up to date with upstream ${upstream:0:7} and ${features[*]}"
             exit 0
           fi
-          echo "Rebuilding: $reason"
-          echo "rebuild=true" >> "$GITHUB_OUTPUT"
-          echo "old=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'Rebuilding: %s\n' "${reasons[@]}"
+          # always=false: push only if the content changes, since a feature
+          # branch upstream squash-merged stays "new" but changes nothing.
+          {
+            echo "rebuild=true"
+            echo "always=$always"
+            echo "old=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Rebuild on upstream
+        id: rebuild
         if: steps.decide.outputs.rebuild == 'true'
+        env:
+          ALWAYS: ${{ steps.decide.outputs.always }}
+          OLD: ${{ steps.decide.outputs.old }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          read -r -a features <<<"$FEATURES"
           # Run a copy: the rebuild checks out upstream, which lacks the script.
           cp .github/scripts/rebuild-on-upstream.sh "$RUNNER_TEMP/"
-          bash "$RUNNER_TEMP/rebuild-on-upstream.sh" "upstream/$UPSTREAM_BRANCH"
+          bash "$RUNNER_TEMP/rebuild-on-upstream.sh" "upstream/$UPSTREAM_BRANCH" "${features[@]}"
+          if [ "$ALWAYS" != true ] && git diff --quiet "$OLD" HEAD; then
+            echo "Same content as $BRANCH: nothing to push"
+            exit 0
+          fi
+          echo "push=true" >> "$GITHUB_OUTPUT"
           echo "### Rebuilt $BRANCH" >> "$GITHUB_STEP_SUMMARY"
           git log --first-parent --format='- %h %s' "upstream/$UPSTREAM_BRANCH..HEAD" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Push
-        if: steps.decide.outputs.rebuild == 'true'
+        if: steps.rebuild.outputs.push == 'true'
         env:
           OLD: ${{ steps.decide.outputs.old }}
         run: |
