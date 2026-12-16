@@ -56,10 +56,12 @@ env:
   UPSTREAM_URL: https://github.com/EasySpotApp/EasySpot.git
   UPSTREAM_BRANCH: master
   BRANCH: master
-  # Branches of this fork merged into master, in this order
+  # Branches of this fork merged into master, in this order.
+  # feature/classic-bluetooth builds on feature/network-info: rebase both.
   FEATURES: >-
     feature/shizuku-compatible-providers
     feature/network-info
+    feature/classic-bluetooth
   KEEPALIVE_DAYS: 30
 
 jobs:
